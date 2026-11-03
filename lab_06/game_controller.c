@@ -1,8 +1,3 @@
-/* 
-* Bob Turney
-* compile command
-*          $ gcc -o game_controller game_controller.c
-*/
 
 #define _GNU_SOURCE
 
@@ -21,47 +16,40 @@
 
 #define CONTROLLER_DEVICE "/dev/input/event6"
 
-atomic_bool running = true; 
+#define LOG_DURATION_MS 15000
+#define LOG_INTERVAL_MS 20
 
-static const char *button_name(unsigned short code)
-{
-    switch(code)
-    {
-        case BTN_A:        return "A";
-        case BTN_B:        return "B";
-        case BTN_X:        return "X";
-        case BTN_Y:        return "Y";
+atomic_bool running = true;
 
-        case BTN_TL:       return "LEFT_BUMPER";
-        case BTN_TR:       return "RIGHT_BUMPER";
-
-        case BTN_TL2:      return "LEFT_TRIGGER";
-        case BTN_TR2:      return "RIGHT_TRIGGER";
-
-        case BTN_SELECT:   return "SELECT";
-        case BTN_START:    return "START";
-        case BTN_MODE:     return "HOME";
-
-        case BTN_THUMBL:   return "LEFT_STICK_BUTTON";
-        case BTN_THUMBR:   return "RIGHT_STICK_BUTTON";
-
-        case BTN_DPAD_UP:     return "DPAD_UP";
-        case BTN_DPAD_DOWN:   return "DPAD_DOWN";
-        case BTN_DPAD_LEFT:   return "DPAD_LEFT";
-        case BTN_DPAD_RIGHT:  return "DPAD_RIGHT";
-
-        default:
-            return "UNKNOWN_BUTTON";
-    }
-}
+void run_motors(int yvalue, int xvalue, float PWMH, float PWML);
 
 int main(void)
 {
     int fd = open(CONTROLLER_DEVICE, O_RDONLY);
 
+    float PWMH = 0.25;
+    float PWML = 0.1;
+
+    float left_pwm = 0.0;
+    float right_pwm = 0.0;
+
+    float target_speed = 0.0;
+    float measured_speed = 0.0;
+
+    int mode = 0;
+
     if (fd < 0)
     {
         perror("open");
+        return EXIT_FAILURE;
+    }
+
+    FILE *log = fopen("motor_data.csv", "w");
+
+    if (log == NULL)
+    {
+        perror("fopen");
+        close(fd);
         return EXIT_FAILURE;
     }
 
@@ -71,43 +59,74 @@ int main(void)
     printf("Monitoring controller: %s\n", CONTROLLER_DEVICE);
     printf("Press buttons on the controller...\n\n");
 
-
     struct input_event ev;
     int abs_values[ABS_MAX] = { 0 };
 
-    while (1)
-    {
+    fprintf(log, "time_ms,target_speed,measured_speed,left_pwm,right_pwm,mode\n");
+
+    struct timespec start_time;
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+
+    long next_log_ms = LOG_INTERVAL_MS;
+
+    while (running) {
+
         ssize_t bytes = read(fd, &ev, sizeof(ev));
 
-
-        if (ev.type == EV_KEY)
-
-
-        if (bytes < 0)
-        {
+        if (bytes < 0) {
             perror("read");
             break;
         }
 
-        if (bytes != sizeof(ev))
+        if (bytes != sizeof(ev)) {
             continue;
+        }
 
-        if (ev.type == EV_KEY)
-        {
-            const char *name = button_name(ev.code);
+        if (ev.type == EV_KEY) {
 
-            if (ev.value == 1){
-                printf("BUTTON PRESSED  : %s (code=%u)\n",name, ev.code);
+            if (ev.value == 1) {
+
+                // B Button
+                if(ev.code == 305){
+                    pwm_set_duty(1, 0);
+                    pwm_set_duty(0, 0);
+
+                    left_pwm = 0.0;
+                    right_pwm = 0.0;
+                }
+
+                // A Button
+                if(ev.code == 304){
+                    PWMH = 0.45;
+                    PWML = 0.15;
+                    mode = 1;
+                }
+
+                // X Button
+                if(ev.code == 308){
+                    running = false;
+                }
+
+                printf("BUTTON PRESSED  : %u (code=%u)\n", ev.type, ev.code);
                 fflush(stdout);
             }
-            else if (ev.value == 0){
-                printf("BUTTON RELEASED : %s (code=%u)\n",name, ev.code);
+
+            else if (ev.value == 0) {
+
+                printf("BUTTON RELEASED : %u (code=%u)\n", ev.type, ev.code);
                 fflush(stdout);
+
+                // A Button
+                if(ev.code == 304){
+                    PWMH = 0.25;
+                    PWML = 0.10;
+                    mode = 0;
+                }
             }
         }
 
-        if (ev.type == EV_ABS)
-        {
+        else if (ev.type == EV_ABS) {
+
             if (ev.code < ABS_MAX) {
                 abs_values[ev.code] = ev.value;
             }
@@ -115,61 +134,136 @@ int main(void)
             int yvalue = abs_values[17];
             int xvalue = abs_values[16];
 
-            printf("AXIS %u VALUE %d Type %u\n",ev.code, ev.value, ev.type);
+            printf("AXIS %u VALUE %d Type %u\n", ev.code, ev.value, ev.type);
             fflush(stdout);
-            
 
-            switch(yvalue){
-                //BWD
+            run_motors(yvalue, xvalue, PWMH, PWML);
+
+            // Calculate PWM values for CSV
+            // Channel 1 = left motor
+            // Channel 0 = right motor
+
+            switch (yvalue) {
+
+                // BWD
                 case 1:
-                    if(xvalue == -1){
-                    pwm_set_duty(1, -0.25);
-                    pwm_set_duty(0, 0.1);
+                    if (xvalue == -1) {
+                        left_pwm = -PWMH;
+                        right_pwm = PWML;
                     }
-
-                    else if(xvalue == 1){
-                    pwm_set_duty(1, -0.1);
-                    pwm_set_duty(0, 0.25);
+                    else if (xvalue == 1) {
+                        left_pwm = -PWML;
+                        right_pwm = PWMH;
                     }
-
-                    else{
-                    pwm_set_duty(1, -0.25);
-                    pwm_set_duty(0, 0.25);
-                    }   
+                    else {
+                        left_pwm = -PWMH;
+                        right_pwm = PWMH;
+                    }
                     break;
-                //FWD
+
+                // FWD
                 case -1:
-                    if(xvalue == -1){
-                    pwm_set_duty(1, 0.25);
-                    pwm_set_duty(0, -0.1);
+                    if (xvalue == -1) {
+                        left_pwm = PWMH;
+                        right_pwm = -PWML;
                     }
-                    else if(xvalue == 1){
-                    pwm_set_duty(1, 0.1);
-                    pwm_set_duty(0, -0.25);
+                    else if (xvalue == 1) {
+                        left_pwm = PWML;
+                        right_pwm = -PWMH;
                     }
-                    else{
-                    pwm_set_duty(1, 0.25);
-                    pwm_set_duty(0, -0.25);
+                    else {
+                        left_pwm = PWMH;
+                        right_pwm = -PWMH;
                     }
                     break;
-                    
+
                 default:
-                    pwm_set_duty(1, 0);
-                    pwm_set_duty(0, 0); 
+                    left_pwm = 0.0;
+                    right_pwm = 0.0;
                     break;
             }
-            
-
-
-
-
         }
-        
+
+        // CSV DATA LOGGING
+
+        struct timespec current_time;
+        clock_gettime(CLOCK_MONOTONIC, &current_time);
+
+        long time_ms = (current_time.tv_sec - start_time.tv_sec) * 1000L
+                     + (current_time.tv_nsec - start_time.tv_nsec) / 1000000L;
+
+        if (time_ms >= next_log_ms) {
+
+            measured_speed = encoder_get_speed(0);
+
+            fprintf(log, "%ld,%.2f,%.2f,%.2f,%.2f,%d\n",
+                    time_ms,
+                    target_speed,
+                    measured_speed,
+                    left_pwm,
+                    right_pwm,
+                    mode);
+
+            fflush(log);
+
+            next_log_ms += LOG_INTERVAL_MS;
+        }
+
+        if (time_ms >= LOG_DURATION_MS) {
+            running = false;
+        }
     }
 
+    pwm_set_duty(1, 0);
+    pwm_set_duty(0, 0);
 
-    
-
+    fclose(log);
     close(fd);
+
+    encoder_cleanup();
+    pwm_cleanup();
+
     return EXIT_SUCCESS;
+}
+
+
+void run_motors(int yvalue, int xvalue, float PWMH, float PWML){
+    switch (yvalue){
+                // BWD
+                case 1:
+                    if (xvalue == -1){
+                        pwm_set_duty(1, -PWMH);
+                        pwm_set_duty(0, PWML);
+                    }
+                    else if (xvalue == 1){
+                        pwm_set_duty(1, -PWML);
+                        pwm_set_duty(0, PWMH);
+                    }
+                    else{
+                        pwm_set_duty(1, -PWMH);
+                        pwm_set_duty(0, PWMH);
+                    }
+                    break;
+
+                // FWD
+                case -1:
+                    if (xvalue == -1){
+                        pwm_set_duty(1, PWMH);
+                        pwm_set_duty(0, -PWML);
+                    }
+                    else if (xvalue == 1){
+                        pwm_set_duty(1, PWML);
+                        pwm_set_duty(0, -PWMH);
+                    }
+                    else{
+                        pwm_set_duty(1, PWMH);
+                        pwm_set_duty(0, -PWMH);
+                    }
+                    break;
+
+                default:
+                    pwm_set_duty(1, 0);
+                    pwm_set_duty(0, 0);
+                    break;
+    }
 }
